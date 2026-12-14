@@ -89,3 +89,7 @@ The UI uses a font with Greek support, so device names in Greek show up correctl
 ## Support
 
 If you find this useful, you can [buy me a beer](https://www.paypal.com/donate/?business=kyriakos.terzopoulos%40gmail.com&item_name=Buy+me+a+beer&currency_code=EUR). Thanks!
+
+## License
+
+MIT. See [LICENSE](LICENSE).
