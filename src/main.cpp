@@ -260,7 +260,44 @@ static void drawSwitch(int x, int y, const Device &d) {
   }
 }
 
+// Battery level is read over I2C from the PMIC, so only refresh it every few seconds.
+static int batteryLevel = -1;
+static bool batteryCharging = false;
+
+static void updateBattery() {
+  static uint32_t last = 0;
+  if (last != 0 && millis() - last < 5000) return;
+  last = millis() | 1;
+  batteryLevel = M5.Power.getBatteryLevel();  // 0-100, or <0 if unknown
+  batteryCharging = M5.Power.isCharging() == m5::Power_Class::is_charging;
+}
+
+// Draws a battery icon with the percentage to its left; right edge at `right`.
+// Returns the x where the drawing starts.
+static int drawBattery(int right, int cy) {
+  if (batteryLevel < 0) return right;
+  const int w = 22, h = 11;
+  int x = right - w - 2, y = cy - h / 2;
+  uint16_t col = batteryCharging ? C_OK : batteryLevel > 50 ? C_OK : batteryLevel > 20 ? C_WARN : C_ERR;
+  canvas.drawRect(x, y, w, h, C_TEXT);
+  canvas.fillRect(x + w, cy - 2, 2, 5, C_TEXT);  // terminal nub
+  int fill = (w - 4) * batteryLevel / 100;
+  if (fill > 0) canvas.fillRect(x + 2, y + 2, fill, h - 4, col);
+  if (batteryCharging) {  // small lightning bolt
+    int bx = x + w / 2;
+    canvas.fillTriangle(bx + 2, y - 1, bx - 3, cy + 1, bx, cy + 1, C_TEXT);
+    canvas.fillTriangle(bx - 2, y + h, bx + 3, cy - 1, bx, cy - 1, C_TEXT);
+  }
+  char pct[8];
+  snprintf(pct, sizeof(pct), "%d%%", batteryLevel);
+  canvas.setTextDatum(middle_right);
+  canvas.setTextColor(C_TEXT);
+  canvas.drawString(pct, x - 4, cy);
+  return x - 4 - canvas.textWidth(pct);
+}
+
 static void drawHeader(NetState ns) {
+  updateBattery();
   canvas.fillRect(0, 0, SCR_W, HEADER_H, C_HEADER);
   canvas.setFont(&fontGreek);
   canvas.setTextDatum(middle_left);
@@ -284,6 +321,7 @@ static void drawHeader(NetState ns) {
   canvas.setTextColor(C_TEXT);
   canvas.drawString(label, SCR_W - 26, HEADER_H / 2);
   canvas.fillCircle(SCR_W - 14, HEADER_H / 2, 5, col);
+  drawBattery(SCR_W - 26 - canvas.textWidth(label) - 10, HEADER_H / 2);
 }
 
 static void drawMessage(const char *l1, const char *l2, const char *l3) {
