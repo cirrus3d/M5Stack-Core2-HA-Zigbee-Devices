@@ -64,7 +64,7 @@ It shows every Zigbee2MQTT cover, switch and light that Home Assistant knows abo
 - Bottom buttons: left is page up, middle jumps to the top, right is page down.
 - Amber rows are Zigbee2MQTT groups. They are listed first.
 - Greyed out rows are devices that are currently unavailable.
-- The screen dims after one minute. The first touch only wakes it up.
+- The screen dims after 20 seconds and turns off after 40. Touch it to wake it up; that first touch does nothing else.
 
 ### Header bar
 
@@ -77,9 +77,17 @@ It shows every Zigbee2MQTT cover, switch and light that Home Assistant knows abo
 
 ## How it works
 
-Every 3 seconds the Core2 sends one request to the Home Assistant `/api/template` endpoint. The template lists all MQTT `cover`, `switch` and `light` entities (skipping the Zigbee2MQTT bridge) with their state and name. Tapping a toggle calls the matching Home Assistant service (`cover.open_cover`, `cover.close_cover`, `cover.stop_cover`, `homeassistant.turn_on` or `homeassistant.turn_off`).
+While the screen is on, every 3 seconds the Core2 sends one request to the Home Assistant `/api/template` endpoint. The template lists all MQTT `cover`, `switch` and `light` entities (skipping the Zigbee2MQTT bridge) with their state and name. Tapping a toggle calls the matching Home Assistant service (`cover.open_cover`, `cover.close_cover`, `cover.stop_cover`, `homeassistant.turn_on` or `homeassistant.turn_off`).
 
 The UI uses a font with Greek support, so device names in Greek show up correctly.
+
+## Battery
+
+- On battery, once the screen turns off the Core2 goes into light sleep: Wi-Fi is off and the CPU is halted until you touch the screen. After a wake-up it needs a few seconds to reconnect (the header shows `WiFi...`); taps made in the meantime are sent as soon as it is back.
+- On USB power it does not sleep. The screen still turns off, but it stays connected and responds right away.
+- While awake, the CPU runs at 160 MHz instead of 240 MHz and the screen is redrawn only when something changes.
+- The IMU, microphone, speaker and the 5 V output on the expansion port are switched off. Set `cfg.output_power = true` in `setup()` if you power a module from the Core2.
+- The timeouts and brightness are constants near the top of the UI section in `src/main.cpp` (`DIM_AFTER_MS`, `OFF_AFTER_MS`, `BRIGHT_ON`, `BRIGHT_DIM`, `CPU_MHZ`).
 
 ## Notes
 

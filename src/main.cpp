@@ -42,6 +42,12 @@ static volatile NetState netState = NET_WIFI;
 static volatile int lastHttpCode = 0;
 static volatile bool dirty = true;
 
+// Power management, shared between the UI loop and the network task.
+static volatile bool screenOn = true;       // false: nobody is looking, poll rarely
+static volatile bool pollNow = false;       // UI asks for an immediate refresh
+static volatile bool sleepRequest = false;  // UI asks the network task to shut the radio down
+static volatile bool radioOff = false;      // network task confirms the radio is down
+
 static bool configured() {
   return strcmp(WIFI_PASS, "CHANGE_ME") != 0 && strcmp(HA_TOKEN, "CHANGE_ME") != 0;
 }
@@ -72,7 +78,7 @@ static bool haPost(const String &path, const String &body, String *response) {
     if (code == 200 && response) *response = text;
   }
   http.end();  // keeps the socket open when the server allows keep-alive
-  if (logged < 6) {
+  if (logged < 12) {
     logged++;
     Serial.printf("[http] %s -> %d in %u ms\n", path.c_str(), code, (unsigned)(millis() - t0));
   }
@@ -150,27 +156,67 @@ static void sendCommand(const Command &c) {
   Serial.printf("[cmd] %s action=%d -> %s (http %d)\n", c.id, c.action, ok ? "ok" : "FAILED", (int)lastHttpCode);
 }
 
+// Remembering the access point lets a wake-up reconnect without a channel scan.
+static uint8_t apBssid[6];
+static int32_t apChannel = 0;
+
+static void wifiStart() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(WIFI_PS_MIN_MODEM);  // radio naps between access point beacons
+  if (apChannel) WiFi.begin(WIFI_SSID, WIFI_PASS, apChannel, apBssid);
+  else WiFi.begin(WIFI_SSID, WIFI_PASS);
+}
+
 static void netTask(void *) {
   if (!configured()) {
     netState = NET_NOCONFIG;
+    radioOff = true;
     vTaskDelete(nullptr);
   }
   tls.setInsecure();  // LAN reverse proxy with a private certificate
-  WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  wifiStart();
   uint32_t lastPoll = 0, lastBegin = millis();
+  bool wasConnected = false;
   for (;;) {
+    if (sleepRequest) {  // going to light sleep: close everything, radio off
+      http.end();
+      tls.stop();
+      plain.stop();
+      WiFi.disconnect(true);
+      WiFi.mode(WIFI_OFF);
+      radioOff = true;
+      while (sleepRequest) vTaskDelay(pdMS_TO_TICKS(20));
+      radioOff = false;
+      wifiStart();
+      lastBegin = millis();
+      lastPoll = 0;
+      wasConnected = false;
+      netState = NET_WIFI;
+      dirty = true;
+      continue;
+    }
     if (WiFi.status() != WL_CONNECTED) {
       if (netState != NET_WIFI) dirty = true;
       netState = NET_WIFI;
+      if (wasConnected) {
+        wasConnected = false;
+        lastBegin = millis();
+      }
       if (millis() - lastBegin > 15000) {
         lastBegin = millis();
+        apChannel = 0;  // the access point may have moved: scan again
         WiFi.disconnect();
-        WiFi.begin(WIFI_SSID, WIFI_PASS);
+        wifiStart();
       }
-      vTaskDelay(pdMS_TO_TICKS(300));
+      vTaskDelay(pdMS_TO_TICKS(100));
       continue;
+    }
+    if (!wasConnected) {
+      wasConnected = true;
+      apChannel = WiFi.channel();
+      if (WiFi.BSSID()) memcpy(apBssid, WiFi.BSSID(), 6);
+      else apChannel = 0;
     }
     Command c;
     bool sent = false;
@@ -178,7 +224,10 @@ static void netTask(void *) {
       sendCommand(c);
       sent = true;
     }
-    if (sent || lastPoll == 0 || millis() - lastPoll > 3000) {
+    // With the screen off (on USB power) a slow poll just keeps the connection warm.
+    uint32_t interval = screenOn ? 3000 : 20000;
+    if (sent || pollNow || lastPoll == 0 || millis() - lastPoll > interval) {
+      pollNow = false;
       if (sent) vTaskDelay(pdMS_TO_TICKS(400));
       poll();
       lastPoll = millis();
@@ -208,7 +257,23 @@ static const uint16_t C_STOP = 0xC986, C_OK = 0x2E8B, C_ERR = 0xE8A4, C_WARN = 0
 static float scrollY = 0;
 static float scrollStart = 0;
 static uint32_t lastTouch = 0;
-static bool dimmed = false;
+
+// Screen timeline: full brightness -> dimmed -> off. Once off, the Core2 goes into
+// light sleep (Wi-Fi off, CPU halted) until the screen is touched. On USB power it
+// stays awake with the screen off instead, so it responds instantly.
+enum ScreenState { SCREEN_ON, SCREEN_DIM, SCREEN_OFF };
+static ScreenState screen = SCREEN_ON;
+static const uint8_t BRIGHT_ON = 128, BRIGHT_DIM = 30;
+#ifndef CPU_MHZ
+#define CPU_MHZ 160  // 80 saves a little more, but doubles the reconnect time after a wake-up
+#endif
+#ifdef SLEEP_TEST  // bench test: short timeouts, sleep even on USB, wake by timer
+static const uint32_t DIM_AFTER_MS = 8000, OFF_AFTER_MS = 20000;
+static const uint64_t SLEEP_WAKE_US = 15000000ULL;
+#else
+static const uint32_t DIM_AFTER_MS = 20000, OFF_AFTER_MS = 40000;
+static const uint64_t SLEEP_WAKE_US = m5::Power_Class::sleep_no_timer;
+#endif
 
 static int maxScroll(size_t n) {
   int m = (int)n * ROW_H - VIEW_H;
@@ -435,13 +500,69 @@ static void scrollBy(int dy) {
   dirty = true;
 }
 
+// True while USB power is connected (refreshed every 2 s; it is an I2C read).
+static bool externalPower() {
+#ifdef SLEEP_TEST
+  return false;
+#else
+  static uint32_t last = 0;
+  static bool ext = false;
+  if (last == 0 || millis() - last > 2000) {
+    last = millis() | 1;
+    ext = M5.Power.getVBUSVoltage() > 4000;  // mV; -1 when the PMIC cannot tell
+  }
+  return ext;
+#endif
+}
+
+static void screenWake() {
+  if (screen == SCREEN_OFF) {
+    M5.Display.wakeup();
+    screenOn = true;
+    pollNow = true;
+    draw();  // show the last known states before the backlight comes on
+  }
+  M5.Display.setBrightness(BRIGHT_ON);
+  screen = SCREEN_ON;
+}
+
+static void screenOff() {
+  M5.Display.setBrightness(0);
+  M5.Display.sleep();
+  screen = SCREEN_OFF;
+  screenOn = false;
+}
+
+// Shuts the radio down, halts the CPU until the screen is touched, then brings
+// everything back. Returns after wake-up.
+static void lightSleep() {
+  Serial.println("[power] light sleep");
+  sleepRequest = true;
+  uint32_t t0 = millis();
+  while (!radioOff && millis() - t0 < 12000) delay(10);  // a request may be in flight
+  M5.Power.setLed(0);
+  Serial.flush();
+  M5.Power.lightSleep(SLEEP_WAKE_US, true);
+  M5.Power.setLed(255);
+  sleepRequest = false;
+  Serial.printf("[power] woke up, cause=%d\n", (int)esp_sleep_get_wakeup_cause());
+}
+
 void setup() {
   auto cfg = M5.config();
+  cfg.internal_imu = false;  // unused hardware stays powered down
+  cfg.internal_mic = false;
+  cfg.internal_spk = false;
+  cfg.output_power = false;  // no 5 V boost for the expansion port
   M5.begin(cfg);
+  // A slower clock uses less power. It is set once, before Wi-Fi starts: changing it
+  // while a connection is open makes the connection stall.
+  setCpuFrequencyMhz(CPU_MHZ);
   Serial.begin(115200);
-  M5.Display.setBrightness(160);
-  Serial.printf("\n[boot] HomeStack Device Manager, board=%d, display=%dx%d, configured=%d\n",
-                (int)M5.getBoard(), (int)M5.Display.width(), (int)M5.Display.height(), (int)configured());
+  M5.Display.setBrightness(BRIGHT_ON);
+  Serial.printf("\n[boot] HomeStack Device Manager, board=%d, display=%dx%d, configured=%d, vbus=%d mV\n",
+                (int)M5.getBoard(), (int)M5.Display.width(), (int)M5.Display.height(), (int)configured(),
+                (int)M5.Power.getVBUSVoltage());
 
   canvas.setPsram(true);
   canvas.setColorDepth(16);
@@ -456,18 +577,30 @@ void setup() {
 void loop() {
   M5.update();
   uint32_t now = millis();
+  static bool swallow = false;  // the touch that wakes a dark screen does nothing else
 
-  if (M5.Touch.getCount() > 0 || M5.BtnA.isPressed() || M5.BtnB.isPressed() || M5.BtnC.isPressed()) {
+  bool touched = M5.Touch.getCount() > 0 || M5.BtnA.isPressed() || M5.BtnB.isPressed() || M5.BtnC.isPressed();
+  if (touched) {
     lastTouch = now;
+    if (screen == SCREEN_OFF) swallow = true;
+    if (screen != SCREEN_ON) screenWake();
+  } else if (screen == SCREEN_ON && now - lastTouch > DIM_AFTER_MS) {
+    screen = SCREEN_DIM;
+    M5.Display.setBrightness(BRIGHT_DIM);
+  } else if (screen == SCREEN_DIM && now - lastTouch > OFF_AFTER_MS) {
+    screenOff();
   }
-  static bool swallow = false;  // the touch that wakes the screen does nothing else
-  if (dimmed && lastTouch == now) {
-    dimmed = false;
+
+  if (screen == SCREEN_OFF) {
+    if (externalPower()) {  // plugged in: stay connected, just idle slowly
+      delay(50);
+      return;
+    }
+    lightSleep();
+    lastTouch = millis();
     swallow = true;
-    M5.Display.setBrightness(160);
-  } else if (!dimmed && now - lastTouch > 60000) {
-    dimmed = true;
-    M5.Display.setBrightness(12);
+    screenWake();
+    return;
   }
 
   auto t = M5.Touch.getDetail();
@@ -486,7 +619,7 @@ void loop() {
   }
 
   static uint32_t lastDraw = 0;
-  if (dirty || now - lastDraw > 1000) {
+  if (dirty || now - lastDraw > 5000) {  // the periodic redraw only refreshes the battery
     dirty = false;
     lastDraw = now;
     draw();
@@ -498,8 +631,8 @@ void loop() {
     xSemaphoreTake(lock, portMAX_DELAY);
     size_t n = devices.size();
     xSemaphoreGive(lock);
-    Serial.printf("[net] state=%d http=%d devices=%u ip=%s\n", (int)lastLogged, (int)lastHttpCode, (unsigned)n,
-                  WiFi.localIP().toString().c_str());
+    Serial.printf("[net] state=%d http=%d devices=%u ip=%s cpu=%u MHz\n", (int)lastLogged, (int)lastHttpCode,
+                  (unsigned)n, WiFi.localIP().toString().c_str(), (unsigned)getCpuFrequencyMhz());
   }
-  delay(5);
+  delay(10);
 }
